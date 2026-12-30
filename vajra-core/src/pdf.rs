@@ -36,13 +36,29 @@ use crate::parse::parse_str;
 /// valid PDF.
 #[cfg(feature = "pdf")]
 pub fn parse_pdf_file(path: &Path) -> Result<Document, VajraError> {
-    let pages = pdf_extract::extract_text_by_pages(path).map_err(|e| VajraError::Parse {
-        byte_offset: 0,
-        message: format!("PDF extraction failed: {e}"),
-        source_path: Some(path.to_path_buf()),
+    let pages = extract_guarded(Some(path), || {
+        pdf_extract::extract_text_by_pages(path).map_err(|e| e.to_string())
     })?;
 
     build_document_from_pages(&pages)
+}
+
+/// Run an extraction, turning a panic inside the PDF libraries into a parse error.
+///
+/// `pdf-extract` and its font parser panic on some real files. The closure only reads its input and
+/// owns everything it builds, so nothing half-made survives the unwind.
+#[cfg(feature = "pdf")]
+fn extract_guarded(
+    path: Option<&Path>,
+    extract: impl FnOnce() -> Result<Vec<String>, String>,
+) -> Result<Vec<String>, VajraError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(extract))
+        .unwrap_or_else(|_| Err("the PDF library could not handle this file".to_string()))
+        .map_err(|e| VajraError::Parse {
+            byte_offset: 0,
+            message: format!("PDF extraction failed: {e}"),
+            source_path: path.map(Path::to_path_buf),
+        })
 }
 
 /// Parse PDF content from an in-memory byte slice.
@@ -52,12 +68,9 @@ pub fn parse_pdf_file(path: &Path) -> Result<Document, VajraError> {
 /// Returns [`VajraError::Parse`] if the data is not a valid PDF.
 #[cfg(feature = "pdf")]
 pub fn parse_pdf_bytes(data: &[u8]) -> Result<Document, VajraError> {
-    let pages =
-        pdf_extract::extract_text_from_mem_by_pages(data).map_err(|e| VajraError::Parse {
-            byte_offset: 0,
-            message: format!("PDF extraction from memory failed: {e}"),
-            source_path: None,
-        })?;
+    let pages = extract_guarded(None, || {
+        pdf_extract::extract_text_from_mem_by_pages(data).map_err(|e| e.to_string())
+    })?;
 
     build_document_from_pages(&pages)
 }
@@ -150,6 +163,18 @@ fn build_document_from_pages(pages: &[String]) -> Result<Document, VajraError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    #[allow(clippy::panic)]
+    fn a_panic_in_the_pdf_library_becomes_a_parse_error() {
+        let path = Path::new("bad.pdf");
+        let result = extract_guarded(Some(path), || panic!("font table"));
+        let Err(VajraError::Parse { source_path, .. }) = result else {
+            panic!("expected a parse error, got {result:?}");
+        };
+        assert_eq!(source_path.as_deref(), Some(path));
+    }
 
     // ---- Error handling tests (work regardless of pdf feature) ----
 

@@ -81,6 +81,9 @@ pub fn load_documents(
     format_override: Option<InputFormat>,
 ) -> Result<Vec<Document>, VajraError> {
     let source = resolve_input(input);
+    if let Some(doc) = load_pdf(&source, format_override)? {
+        return Ok(vec![doc]);
+    }
     let mut loaded = load_input(&source)?;
 
     if let Some(fmt) = format_override {
@@ -88,6 +91,22 @@ pub fn load_documents(
     }
 
     formats::parse_auto(&loaded.content, Some(loaded.format))
+}
+
+/// Load a local PDF, which is binary and so cannot take the text path.
+///
+/// Returns `None` when the input is not a file or its format is not PDF.
+fn load_pdf(
+    source: &InputSource,
+    format_override: Option<InputFormat>,
+) -> Result<Option<Document>, VajraError> {
+    let InputSource::File(path) = source else {
+        return Ok(None);
+    };
+    if format_override.unwrap_or_else(|| formats::detect_format(path)) != InputFormat::Pdf {
+        return Ok(None);
+    }
+    crate::pdf::parse_pdf_file(path).map(Some)
 }
 
 /// Load input and aggregate multi-document formats into a single document.
@@ -112,6 +131,9 @@ pub fn load_documents_aggregated(
     format_override: Option<InputFormat>,
 ) -> Result<Document, VajraError> {
     let source = resolve_input(input);
+    if let Some(doc) = load_pdf(&source, format_override)? {
+        return Ok(doc);
+    }
     let mut loaded = load_input(&source)?;
 
     if let Some(fmt) = format_override {
@@ -616,5 +638,54 @@ mod tests {
             assert_eq!(doc.metadata().total_nodes, reference.metadata().total_nodes);
         }
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // PDF tests
+    // -----------------------------------------------------------------------
+
+    /// A one-page PDF saying "Hello PDF", with a binary comment so it is not valid UTF-8.
+    #[cfg(feature = "pdf")]
+    fn small_pdf() -> Vec<u8> {
+        let page = "BT /F1 12 Tf 10 10 Td (Hello PDF) Tj ET";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+             /Resources << /Font << /F1 5 0 R >> >> >>"
+                .to_string(),
+            format!("<< /Length {} >>\nstream\n{page}\nendstream", page.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_string(),
+        ];
+        let mut out = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).bytes());
+        }
+        let xref = out.len();
+        out.extend(b"xref\n0 6\n0000000000 65535 f \n");
+        for o in offsets {
+            out.extend(format!("{o:010} 00000 n \n").bytes());
+        }
+        out.extend(
+            format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").bytes(),
+        );
+        out
+    }
+
+    #[test]
+    #[cfg(feature = "pdf")]
+    fn a_binary_pdf_loads_by_extension_and_by_override() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, format) in [("a.pdf", None), ("a.bin", Some(InputFormat::Pdf))] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, small_pdf()).unwrap();
+            let input = path.display().to_string();
+            let doc = load_documents_aggregated(&input, format).unwrap();
+            assert!(format!("{doc:?}").contains("Hello PDF"));
+            assert_eq!(load_documents(&input, format).unwrap().len(), 1);
+        }
     }
 }
